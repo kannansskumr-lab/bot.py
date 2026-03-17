@@ -3,8 +3,6 @@ import os, re, json, asyncio, logging, tempfile
 from datetime import datetime, timedelta
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.date import DateTrigger
 from groq import Groq
 from notion_client import Client as NotionClient
 
@@ -18,7 +16,6 @@ NOTION_DATABASE_ID = os.getenv("NOTION_DATABASE_ID")
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 notion      = NotionClient(auth=NOTION_TOKEN)
-scheduler   = BackgroundScheduler()
 
 
 def ai_chat(system, user_message):
@@ -72,32 +69,6 @@ def get_recent_notes(limit=7):
         return []
 
 
-def parse_time_string(time_str):
-    now = datetime.now()
-    s   = time_str.lower().strip()
-    m = re.match(r"in (\d+)\s*(minute|minutes|hour|hours|day|days)", s)
-    if m:
-        n, unit = int(m.group(1)), m.group(2)
-        if "minute" in unit: return now + timedelta(minutes=n)
-        if "hour"   in unit: return now + timedelta(hours=n)
-        if "day"    in unit: return now + timedelta(days=n)
-    m = re.match(r"tomorrow at (\d{1,2}):?(\d{2})?\s*(am|pm)?", s)
-    if m:
-        h, mn, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
-        if ap == "pm" and h != 12: h += 12
-        if ap == "am" and h == 12: h  = 0
-        return (now + timedelta(days=1)).replace(hour=h, minute=mn, second=0, microsecond=0)
-    m = re.match(r"at (\d{1,2}):?(\d{2})?\s*(am|pm)?", s)
-    if m:
-        h, mn, ap = int(m.group(1)), int(m.group(2) or 0), m.group(3)
-        if ap == "pm" and h != 12: h += 12
-        if ap == "am" and h == 12: h  = 0
-        t = now.replace(hour=h, minute=mn, second=0, microsecond=0)
-        if t <= now: t += timedelta(days=1)
-        return t
-    return None
-
-
 def safe_json(raw):
     raw = raw.strip()
     if "```" in raw:
@@ -108,17 +79,7 @@ def safe_json(raw):
     except: return {}
 
 
-def schedule_reminder(bot, chat_id, message, run_at):
-    import asyncio
-    async def _send():
-        await bot.send_message(chat_id=chat_id, text=f"⏰ *Reminder!*\n\n{message}", parse_mode="Markdown")
-    def _run():
-        asyncio.run(_send())
-    scheduler.add_job(_run, trigger=DateTrigger(run_date=run_at),
-                      id=f"r_{chat_id}_{datetime.now().timestamp()}")
-
-
-async def process_note(text, note_type):
+async def process_note(text):
     raw = ai_chat(
         system='Return ONLY valid JSON: {"title":"short title","summary":"2-3 sentences","content":"organized note","tags":["tag1"]}',
         user_message=text,
@@ -145,7 +106,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "*Commands:*\n"
         "📝 /note `<text>` — Save a note\n"
         "✅ /todo `<tasks>` — Create a to-do list\n"
-        "⏰ /remind `<time> <message>` — Set a reminder\n"
+        "⏰ /remind `<time> <message>` — Save a reminder\n"
         "🔍 /research `<topic>` — Deep research\n"
         "📋 /notes — View recent notes\n\n"
         "*Or just send any text or voice message!*",
@@ -158,7 +119,7 @@ async def cmd_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: `/note Your note here`", parse_mode="Markdown")
         return
     msg  = await update.message.reply_text("⏳ Organizing...")
-    note = await process_note(" ".join(context.args), "Note")
+    note = await process_note(" ".join(context.args))
     url  = save_to_notion(note["title"], note["content"], "Note", note["tags"], note["summary"])
     resp = f"✅ *Note saved!*\n\n*{note['title']}*"
     if note["summary"]: resp += f"\n\n_{note['summary']}_"
@@ -180,27 +141,13 @@ async def cmd_todo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if len(context.args) < 2:
-        await update.message.reply_text(
-            "⏰ *Examples:*\n`/remind in 30 minutes Call mom`\n`/remind at 3pm Meeting`\n`/remind tomorrow at 9am Report`",
-            parse_mode="Markdown")
+    if not context.args:
+        await update.message.reply_text("Usage: `/remind tomorrow at 9am Call mom`", parse_mode="Markdown")
         return
-    args = context.args
-    if   args[0].lower() == "in"       and len(args) >= 3: split = 3
-    elif args[0].lower() == "tomorrow" and len(args) >= 3: split = 3
-    elif args[0].lower() == "at"       and len(args) >= 2: split = 2
-    else: split = 2
-    time_str = " ".join(args[:split])
-    reminder = " ".join(args[split:])
-    run_at   = parse_time_string(time_str)
-    if not run_at:
-        await update.message.reply_text("❌ Try: `in 30 minutes`, `at 3pm`, `tomorrow at 9am`", parse_mode="Markdown")
-        return
-    schedule_reminder(context.bot, update.effective_chat.id, reminder, run_at)
-    save_to_notion(f"Reminder: {reminder[:60]}", reminder, "Reminder",
-                   summary=f"Scheduled for {run_at.strftime('%Y-%m-%d %H:%M')}")
+    text = " ".join(context.args)
+    url  = save_to_notion(f"Reminder: {text[:60]}", text, "Reminder")
     await update.message.reply_text(
-        f"⏰ *Reminder set!*\n📅 {run_at.strftime('%B %d at %I:%M %p')}\n💬 {reminder}",
+        f"⏰ *Reminder saved to Notion!*\n\n💬 {text}\n\n_(Check Notion for your reminders)_",
         parse_mode="Markdown")
 
 
@@ -211,7 +158,7 @@ async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query  = " ".join(context.args)
     msg    = await update.message.reply_text(f"🔍 Researching *{query}*...", parse_mode="Markdown")
     result = ai_chat(
-        system="You are an expert researcher. Give thorough overview with key facts, data, perspectives and takeaways. Use markdown.",
+        system="You are an expert researcher. Give a thorough overview with key facts, data, perspectives and takeaways. Use markdown.",
         user_message=f"Research in depth: {query}",
     )
     url  = save_to_notion(f"Research: {query[:70]}", result, "Research", tags=["research"])
@@ -241,7 +188,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         resp = f"✅ *{todo['title']}*\n\n" + "\n".join(f"☐ {t}" for t in todo["tasks"])
         if url: resp += f"\n\n[📎 Saved to Notion]({url})"
     else:
-        note = await process_note(text, "Note")
+        note = await process_note(text)
         url  = save_to_notion(note["title"], note["content"], "Note", note["tags"], note["summary"])
         resp = f"✅ *Note saved!*\n\n*{note['title']}*"
         if note["summary"]: resp += f"\n\n_{note['summary']}_"
@@ -259,7 +206,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         transcript = transcribe_voice(tmp_path)
         await msg.edit_text(f"🎙️ *Transcribed:*\n_{transcript}_\n\n⏳ Saving...", parse_mode="Markdown")
-        note = await process_note(transcript, "Voice")
+        note = await process_note(transcript)
         url  = save_to_notion(note["title"], note["content"], "Voice", note["tags"], note["summary"])
         resp = f"🎙️ *Voice note saved!*\n\n*{note['title']}*"
         if note["summary"]: resp += f"\n\n_{note['summary']}_"
@@ -274,7 +221,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 if __name__ == "__main__":
-    scheduler.start()
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start",    cmd_start))
     app.add_handler(CommandHandler("help",     cmd_start))
