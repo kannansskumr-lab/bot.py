@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-import os, re, json, asyncio, logging, tempfile, requests
-from datetime import datetime, timedelta
+import os, json, asyncio, logging, tempfile
+import urllib.request, urllib.parse
+from datetime import datetime
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
-
 from groq import Groq
 from notion_client import Client as NotionClient
 
@@ -16,7 +16,7 @@ NOTION_TOKEN       = os.getenv("NOTION_TOKEN")
 NOTION_DATABASE_ID = os.getenv("NOTION_DATABASE_ID")
 NEWS_API_KEY       = os.getenv("NEWS_API_KEY")
 WEATHER_API_KEY    = os.getenv("WEATHER_API_KEY")
-USER_CITY          = os.getenv("USER_CITY", "Kochi")
+USER_CITY          = os.getenv("USER_CITY", "Kollam")
 USER_CHAT_ID       = os.getenv("USER_CHAT_ID", "")
 MORNING_HOUR       = int(os.getenv("MORNING_HOUR", "7"))
 MORNING_MINUTE     = int(os.getenv("MORNING_MINUTE", "0"))
@@ -25,9 +25,85 @@ groq_client = Groq(api_key=GROQ_API_KEY)
 notion      = NotionClient(auth=NOTION_TOKEN)
 
 
-# ═══════════════════════════════
-# AI + NOTION HELPERS
-# ═══════════════════════════════
+def http_get(url):
+    try:
+        req  = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        logger.error(f"HTTP error: {e}")
+        return {}
+
+
+def fetch_news_headlines(category="general", country="us", page_size=10):
+    url = (f"https://newsapi.org/v2/top-headlines"
+           f"?country={country}&category={category}"
+           f"&pageSize={page_size}&apiKey={NEWS_API_KEY}")
+    data     = http_get(url)
+    articles = data.get("articles", [])
+    if not articles:
+        return ["❌ No news found."]
+    return [
+        f"{i+1}. *{a['title']}*\n   _{a.get('source',{}).get('name','')}_"
+        for i, a in enumerate(articles[:10]) if a.get("title")
+    ]
+
+
+def fetch_india_news():
+    url = (f"https://newsapi.org/v2/top-headlines"
+           f"?country=in&pageSize=10&apiKey={NEWS_API_KEY}")
+    data     = http_get(url)
+    articles = data.get("articles", [])
+    if not articles:
+        return ["❌ No India news found."]
+    return [
+        f"{i+1}. *{a['title']}*\n   _{a.get('source',{}).get('name','')}_"
+        for i, a in enumerate(articles[:10]) if a.get("title")
+    ]
+
+
+def fetch_kerala_news():
+    q   = urllib.parse.quote("Kerala")
+    url = (f"https://newsapi.org/v2/top-headlines"
+           f"?q={q}&country=in&pageSize=10&apiKey={NEWS_API_KEY}")
+    data     = http_get(url)
+    articles = data.get("articles", [])
+    if not articles:
+        # fallback
+        url2     = f"https://newsapi.org/v2/everything?q={q}&language=en&sortBy=publishedAt&pageSize=10&apiKey={NEWS_API_KEY}"
+        data     = http_get(url2)
+        articles = data.get("articles", [])
+    if not articles:
+        return ["❌ No Kerala news found."]
+    return [
+        f"{i+1}. *{a['title']}*\n   _{a.get('source',{}).get('name','')}_"
+        for i, a in enumerate(articles[:10]) if a.get("title")
+    ]
+
+
+def fetch_weather(city):
+    url  = (f"https://api.weatherapi.com/v1/current.json"
+            f"?key={WEATHER_API_KEY}&q={urllib.parse.quote(city)}&aqi=no")
+    data = http_get(url)
+    if not data or "current" not in data:
+        return f"❌ Weather not found for *{city}*. Check WEATHER\\_API\\_KEY or city name."
+    loc  = data["location"]
+    cur  = data["current"]
+    name = loc.get("name", city)
+    reg  = loc.get("region", "")
+    temp = cur["temp_c"]
+    feel = cur["feelslike_c"]
+    desc = cur["condition"]["text"]
+    humi = cur["humidity"]
+    wind = cur["wind_kph"]
+    uv   = cur.get("uv", "-")
+    return (f"🌤️ *Weather in {name}, {reg}*\n\n"
+            f"🌡️ {temp}°C (feels like {feel}°C)\n"
+            f"☁️ {desc}\n"
+            f"💧 Humidity: {humi}%\n"
+            f"💨 Wind: {wind} km/h\n"
+            f"🔆 UV Index: {uv}")
+
 
 def ai_chat(system, user_message):
     resp = groq_client.chat.completions.create(
@@ -63,7 +139,7 @@ def save_to_notion(title, content, note_type, tags=None, summary=""):
 
 def get_recent_notes(limit=7):
     try:
-        resp = notion.databases.query(
+        resp  = notion.databases.query(
             database_id=NOTION_DATABASE_ID,
             sorts=[{"property": "Date", "direction": "descending"}],
             page_size=limit,
@@ -84,100 +160,14 @@ def safe_json(raw):
     raw = raw.strip()
     if "```" in raw:
         parts = raw.split("```")
-        raw = parts[1] if len(parts) > 1 else parts[0]
+        raw   = parts[1] if len(parts) > 1 else parts[0]
         if raw.startswith("json"): raw = raw[4:]
     try:    return json.loads(raw.strip())
     except: return {}
 
 
-# ═══════════════════════════════
-# NEWS HELPER
-# ═══════════════════════════════
-
-def fetch_news(query, country=None, page_size=10):
-    try:
-        if country:
-            url = (f"https://newsapi.org/v2/top-headlines"
-                   f"?country={country}&pageSize={page_size}&apiKey={NEWS_API_KEY}")
-        else:
-            url = (f"https://newsapi.org/v2/everything"
-                   f"?q={query}&sortBy=publishedAt&language=en"
-                   f"&pageSize={page_size}&apiKey={NEWS_API_KEY}")
-        resp = requests.get(url, timeout=10)
-        data = resp.json()
-        articles = data.get("articles", [])
-        return [
-            f"{i+1}. *{a['title']}*\n   _{a.get('source',{}).get('name','')}_{' — ' + a['url'] if a.get('url') else ''}"
-            for i, a in enumerate(articles[:10]) if a.get("title")
-        ]
-    except Exception as e:
-        logger.error(f"News error: {e}")
-        return ["❌ Could not fetch news right now."]
-
-
-def fetch_weather(city):
-    try:
-        url  = (f"https://api.openweathermap.org/data/2.5/weather"
-                f"?q={city}&appid={WEATHER_API_KEY}&units=metric")
-        data = requests.get(url, timeout=10).json()
-        name = data.get("name", city)
-        temp = data["main"]["temp"]
-        feel = data["main"]["feels_like"]
-        desc = data["weather"][0]["description"].title()
-        humi = data["main"]["humidity"]
-        wind = data["wind"]["speed"]
-        return (f"🌤️ *Weather in {name}*\n\n"
-                f"🌡️ {temp}°C (feels like {feel}°C)\n"
-                f"☁️ {desc}\n"
-                f"💧 Humidity: {humi}%\n"
-                f"💨 Wind: {wind} m/s")
-    except Exception as e:
-        logger.error(f"Weather error: {e}")
-        return "❌ Could not fetch weather."
-
-
-# ═══════════════════════════════
-# MORNING BRIEFING
-# ═══════════════════════════════
-
-async def send_morning_briefing(context):
-    chat_id = USER_CHAT_ID
-    if not chat_id:
-        logger.warning("USER_CHAT_ID not set — can't send morning briefing")
-        return
-
-    date_str = datetime.now().strftime("%A, %B %d %Y")
-    await context.bot.send_message(chat_id=chat_id,
-        text=f"🌅 *Good Morning! Daily Briefing*\n_{date_str}_", parse_mode="Markdown")
-
-    # Weather
-    weather = fetch_weather(USER_CITY)
-    await context.bot.send_message(chat_id=chat_id, text=weather, parse_mode="Markdown")
-
-    # World news
-    world = fetch_news(query="world news", country=None, page_size=10)
-    world_text = "🌍 *Top 10 World News:*\n\n" + "\n\n".join(world)
-    await context.bot.send_message(chat_id=chat_id, text=world_text[:4000], parse_mode="Markdown", disable_web_page_preview=True)
-
-    # India news
-    india = fetch_news(query="India", country="in", page_size=10)
-    india_text = "🇮🇳 *Top 10 India News:*\n\n" + "\n\n".join(india)
-    await context.bot.send_message(chat_id=chat_id, text=india_text[:4000], parse_mode="Markdown", disable_web_page_preview=True)
-
-    # Kerala news
-    kerala = fetch_news(query="Kerala", page_size=10)
-    kerala_text = "🌴 *Top 10 Kerala News:*\n\n" + "\n\n".join(kerala)
-    await context.bot.send_message(chat_id=chat_id, text=kerala_text[:4000], parse_mode="Markdown", disable_web_page_preview=True)
-
-    logger.info("Morning briefing sent!")
-
-
-# ═══════════════════════════════
-# NOTE PROCESSING
-# ═══════════════════════════════
-
 async def process_note(text):
-    raw = ai_chat(
+    raw  = ai_chat(
         system='Return ONLY valid JSON: {"title":"short title","summary":"2-3 sentences","content":"organized note","tags":["tag1"]}',
         user_message=text,
     )
@@ -187,7 +177,7 @@ async def process_note(text):
 
 
 async def process_todo(text):
-    raw = ai_chat(
+    raw   = ai_chat(
         system='Return ONLY valid JSON: {"title":"list title","tasks":["task1","task2"],"summary":"one line"}',
         user_message=text,
     )
@@ -197,55 +187,54 @@ async def process_todo(text):
             "content": "\n".join(tasks), "summary": data.get("summary", "")}
 
 
-# ═══════════════════════════════
-# COMMAND HANDLERS
-# ═══════════════════════════════
+async def send_morning_briefing(context):
+    if not USER_CHAT_ID: return
+    date_str = datetime.now().strftime("%A, %B %d %Y")
+    await context.bot.send_message(chat_id=USER_CHAT_ID,
+        text=f"🌅 *Good Morning!*\n_{date_str}_", parse_mode="Markdown")
+    await context.bot.send_message(chat_id=USER_CHAT_ID,
+        text=fetch_weather(USER_CITY), parse_mode="Markdown")
+    world = fetch_news_headlines(country="us")
+    await context.bot.send_message(chat_id=USER_CHAT_ID,
+        text="🌍 *Top 10 World News:*\n\n" + "\n\n".join(world),
+        parse_mode="Markdown")
+    india = fetch_india_news()
+    await context.bot.send_message(chat_id=USER_CHAT_ID,
+        text="🇮🇳 *Top 10 India News:*\n\n" + "\n\n".join(india),
+        parse_mode="Markdown")
+    kerala = fetch_kerala_news()
+    await context.bot.send_message(chat_id=USER_CHAT_ID,
+        text="🌴 *Top 10 Kerala News:*\n\n" + "\n\n".join(kerala),
+        parse_mode="Markdown")
+
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🤖 *Your Personal AI Intern is ready!*\n\n"
+        "🤖 *Personal AI Intern*\n\n"
         "*📰 News & Weather:*\n"
-        "/news — Full morning briefing now\n"
+        "/news — Full morning briefing\n"
         "/weather — Today's weather\n"
         "/worldnews — Top 10 world news\n"
         "/indianews — Top 10 India news\n"
         "/keralanews — Top 10 Kerala news\n\n"
         "*📝 Notes:*\n"
         "/note `<text>` — Save a note\n"
-        "/todo `<tasks>` — Create to-do list\n"
-        "/remind `<message>` — Save a reminder\n"
+        "/todo `<tasks>` — To-do list\n"
+        "/remind `<message>` — Save reminder\n"
         "/research `<topic>` — Deep research\n"
         "/notes — View recent notes\n\n"
-        "*Or just send any text or voice message!*\n\n"
-        "💡 _Morning briefing sent daily at "
-        f"{MORNING_HOUR}:{MORNING_MINUTE:02d} AM_",
-        parse_mode="Markdown",
-    )
+        "_Just send any text or voice message to save a note!_",
+        parse_mode="Markdown")
 
 
 async def cmd_news(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("📰 Fetching your morning briefing...")
-    date_str = datetime.now().strftime("%A, %B %d %Y")
-
-    weather = fetch_weather(USER_CITY)
-    await update.message.reply_text(weather, parse_mode="Markdown")
-
-    world  = fetch_news(query="world news", page_size=10)
-    await update.message.reply_text(
-        "🌍 *Top 10 World News:*\n\n" + "\n\n".join(world),
-        parse_mode="Markdown", disable_web_page_preview=True)
-
-    india  = fetch_news(query="India", country="in", page_size=10)
-    await update.message.reply_text(
-        "🇮🇳 *Top 10 India News:*\n\n" + "\n\n".join(india),
-        parse_mode="Markdown", disable_web_page_preview=True)
-
-    kerala = fetch_news(query="Kerala", page_size=10)
-    await update.message.reply_text(
-        "🌴 *Top 10 Kerala News:*\n\n" + "\n\n".join(kerala),
-        parse_mode="Markdown", disable_web_page_preview=True)
-
-    await msg.delete()
+    await update.message.reply_text(fetch_weather(USER_CITY), parse_mode="Markdown")
+    world = fetch_news_headlines(country="us")
+    await update.message.reply_text("🌍 *Top 10 World News:*\n\n" + "\n\n".join(world), parse_mode="Markdown")
+    india = fetch_india_news()
+    await update.message.reply_text("🇮🇳 *Top 10 India News:*\n\n" + "\n\n".join(india), parse_mode="Markdown")
+    kerala = fetch_kerala_news()
+    await update.message.reply_text("🌴 *Top 10 Kerala News:*\n\n" + "\n\n".join(kerala), parse_mode="Markdown")
 
 
 async def cmd_weather(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -254,24 +243,21 @@ async def cmd_weather(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_worldnews(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg   = await update.message.reply_text("🌍 Fetching world news...")
-    items = fetch_news(query="world breaking news", page_size=10)
-    await msg.edit_text("🌍 *Top 10 World News:*\n\n" + "\n\n".join(items),
-                        parse_mode="Markdown", disable_web_page_preview=True)
+    msg   = await update.message.reply_text("🌍 Fetching...")
+    items = fetch_news_headlines(country="us")
+    await msg.edit_text("🌍 *Top 10 World News:*\n\n" + "\n\n".join(items), parse_mode="Markdown")
 
 
 async def cmd_indianews(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg   = await update.message.reply_text("🇮🇳 Fetching India news...")
-    items = fetch_news(query="India", country="in", page_size=10)
-    await msg.edit_text("🇮🇳 *Top 10 India News:*\n\n" + "\n\n".join(items),
-                        parse_mode="Markdown", disable_web_page_preview=True)
+    msg   = await update.message.reply_text("🇮🇳 Fetching...")
+    items = fetch_india_news()
+    await msg.edit_text("🇮🇳 *Top 10 India News:*\n\n" + "\n\n".join(items), parse_mode="Markdown")
 
 
 async def cmd_keralanews(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg   = await update.message.reply_text("🌴 Fetching Kerala news...")
-    items = fetch_news(query="Kerala", page_size=10)
-    await msg.edit_text("🌴 *Top 10 Kerala News:*\n\n" + "\n\n".join(items),
-                        parse_mode="Markdown", disable_web_page_preview=True)
+    msg   = await update.message.reply_text("🌴 Fetching...")
+    items = fetch_kerala_news()
+    await msg.edit_text("🌴 *Top 10 Kerala News:*\n\n" + "\n\n".join(items), parse_mode="Markdown")
 
 
 async def cmd_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -290,7 +276,7 @@ async def cmd_note(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_todo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: `/todo task1, task2, task3`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: `/todo task1, task2`", parse_mode="Markdown")
         return
     msg  = await update.message.reply_text("⏳ Building list...")
     todo = await process_todo(" ".join(context.args))
@@ -302,18 +288,16 @@ async def cmd_todo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: `/remind Call mom tomorrow at 9am`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: `/remind Call mom tomorrow`", parse_mode="Markdown")
         return
     text = " ".join(context.args)
-    url  = save_to_notion(f"Reminder: {text[:60]}", text, "Reminder")
-    await update.message.reply_text(
-        f"⏰ *Reminder saved!*\n\n💬 {text}",
-        parse_mode="Markdown")
+    save_to_notion(f"Reminder: {text[:60]}", text, "Reminder")
+    await update.message.reply_text(f"⏰ *Reminder saved!*\n\n💬 {text}", parse_mode="Markdown")
 
 
 async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: `/research your topic`", parse_mode="Markdown")
+        await update.message.reply_text("Usage: `/research topic`", parse_mode="Markdown")
         return
     query  = " ".join(context.args)
     msg    = await update.message.reply_text(f"🔍 Researching *{query}*...", parse_mode="Markdown")
@@ -328,7 +312,7 @@ async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_notes(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg   = await update.message.reply_text("📋 Fetching notes...")
+    msg   = await update.message.reply_text("📋 Fetching...")
     notes = get_recent_notes(7)
     if not notes:
         await msg.edit_text("📭 No notes yet!")
@@ -382,15 +366,8 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except: pass
 
 
-# ═══════════════════════════════
-# MAIN
-# ═══════════════════════════════
-
 if __name__ == "__main__":
-    from telegram.ext import JobQueue
     app = Application.builder().token(TELEGRAM_TOKEN).build()
-
-    # Register handlers
     app.add_handler(CommandHandler("start",      cmd_start))
     app.add_handler(CommandHandler("help",       cmd_start))
     app.add_handler(CommandHandler("news",       cmd_news))
@@ -406,15 +383,12 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
 
-    # Schedule morning briefing using PTB built-in job queue
-    if USER_CHAT_ID and NEWS_API_KEY and WEATHER_API_KEY:
+    if USER_CHAT_ID:
+        import datetime as dt
         app.job_queue.run_daily(
             send_morning_briefing,
-            time=datetime.now().replace(
-                hour=MORNING_HOUR, minute=MORNING_MINUTE, second=0, microsecond=0
-            ).timetz(),
+            time=dt.time(hour=MORNING_HOUR, minute=MORNING_MINUTE, second=0),
         )
-        logger.info(f"Morning briefing scheduled at {MORNING_HOUR}:{MORNING_MINUTE:02d}")
 
     logger.info("🤖 Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
